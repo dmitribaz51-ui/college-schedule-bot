@@ -69,6 +69,18 @@ def test_class_hour_shift_times() -> None:
     assert get_class_hour_range(0, "ТД-24-9") is None
 
 
+def test_class_hour_at_1610_ends_at_1630() -> None:
+    """В Excel у классного часа перед 5-й парой указано только 16:10."""
+    lesson = Lesson(subject="Классный час Бурунова НВ", room="202а",
+                    lesson_number=5, source_type="changes")
+    with patch.object(schedule_service.repo, "get_lessons", return_value=[lesson]), \
+            patch("app.services.class_hour.get_class_hour_start", return_value="16:10"):
+        text = schedule_service.format_day_schedule("ТД-24-9", date(2026, 11, 30))
+
+    assert "🕒 <code>16:10-16:30</code> <b>Классный час</b>" in text
+    assert "16:10-16:10" not in text
+
+
 def test_time_cell_is_not_lesson_number() -> None:
     from app.parser.excel_parser import parse_lesson_number
     assert parse_lesson_number("14:10:00") is None
