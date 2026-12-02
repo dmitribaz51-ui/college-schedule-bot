@@ -81,6 +81,47 @@ def test_class_hour_at_1610_ends_at_1630() -> None:
     assert "16:10-16:10" not in text
 
 
+def test_exam_spanning_two_pairs_is_one_lesson() -> None:
+    exam = "Экзамен 10:05 МДК.02.02 Ценообразование в торговой деятельности"
+    lessons = [
+        Lesson(subject=exam, lesson_number=2, source_type="changes"),
+        Lesson(subject=exam, teacher="Агаджанян ДС", room="205",
+               lesson_number=3, source_type="changes"),
+    ]
+    with patch.object(schedule_service.repo, "get_lessons", return_value=lessons):
+        items, _ = schedule_service.get_day_schedule(
+            "ТД-24-9К-1", date(2026, 12, 1), "permskaya", 3
+        )
+        text = schedule_service.format_day_schedule(
+            "ТД-24-9К-1", date(2026, 12, 1), "permskaya", 3
+        )
+
+    assert len(items) == 1
+    number, merged, _ = items[0]
+    assert number == 2
+    assert merged.subject == "Экзамен МДК.02.02 Ценообразование в торговой деятельности"
+    assert (merged.start_time, merged.end_time) == ("10:05", "13:25")
+    assert (merged.teacher, merged.room) == ("Агаджанян ДС", "205")
+    assert "2️⃣ <code>10:05-13:25</code>" in text
+    assert "3️⃣" not in text
+    assert "Экзамен 10:05" not in text
+
+
+def test_different_exams_are_not_merged() -> None:
+    lessons = [
+        Lesson(subject="Экзамен 10:05 МДК.02.02 Ценообразование",
+               lesson_number=2, source_type="changes"),
+        Lesson(subject="Экзамен 12:00 МДК.02.02 Ценообразование",
+               lesson_number=3, source_type="changes"),
+    ]
+    with patch.object(schedule_service.repo, "get_lessons", return_value=lessons):
+        items, _ = schedule_service.get_day_schedule(
+            "ТД-24-9К-1", date(2026, 12, 1), "permskaya", 3
+        )
+
+    assert [number for number, _, _ in items] == [2, 3]
+
+
 def test_time_cell_is_not_lesson_number() -> None:
     from app.parser.excel_parser import parse_lesson_number
     assert parse_lesson_number("14:10:00") is None

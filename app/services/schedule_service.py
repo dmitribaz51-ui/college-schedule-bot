@@ -14,12 +14,119 @@ from app.parser.excel_parser import (
 )
 from app.services.bell_times import get_lesson_time_range
 from app.services.class_hour import get_class_hour_range
-from app.utils import human_date, get_lesson_times
+from app.utils import human_date, get_lesson_times, is_part_time_group
 
 NUMBER_EMOJI = {
     0: "0️⃣", 1: "1️⃣", 2: "2️⃣", 3: "3️⃣", 4: "4️⃣",
     5: "5️⃣", 6: "6️⃣", 7: "7️⃣", 8: "8️⃣",
 }
+
+# Экзамен в Excel часто занимает несколько пар: ячейка с «Экзамен 10:05 …»
+# объединена по вертикали, а в каждой строке повторяется один и тот же текст.
+# В базе такие строки лежат как пары 2 и 3; для студента это один экзамен
+# с диапазоном 10:05–13:25, а не две отдельные пары.
+EXAM_LABEL_RE = (
+    r"(?:Экзамен|Диф\.?\s*зач[её]т|Дифференцированный\s+зач[её]т"
+    r"|Квалификационный\s+экзамен)"
+)
+EXAM_START_RE = re.compile(
+    rf"^\s*(?P<label>{EXAM_LABEL_RE})\s+"
+    r"(?P<time>\d{1,2}[:.]\d{2})(?:\s+|$)",
+    re.IGNORECASE,
+)
+
+
+def _exam_info(subject: str | None) -> tuple[str, str] | None:
+    """Возвращает (предмет без встроенного времени, начало экзамена)."""
+    text = subject or ""
+    match = EXAM_START_RE.match(text)
+    if not match:
+        return None
+    rest = text[match.end():].strip()
+    cleaned = f"{match.group('label')} {rest}".strip()
+    return cleaned, match.group("time").replace(".", ":")
+
+
+def _normalized_subject(subject: str | None) -> str:
+    return " ".join((subject or "").split())
+
+
+def _lesson_time_range(lesson, number: int, group: str, day: date,
+                       faculty: str, course: int | None):
+    """Время пары для показа: из БД/файла звонков либо из расписания звонков."""
+    if lesson.start_time:
+        return lesson.start_time, lesson.end_time
+    if "классный час" in (lesson.subject or "").lower():
+        return _class_hour_range(lesson, group)
+    lesson_times = get_lesson_times(day, faculty, course)
+    return get_lesson_time_range(lesson.source_file_id, group, number) or lesson_times.get(number)
+
+
+def _merge_exam_pairs(items: list[tuple], group: str, day: date,
+                      faculty: str, course: int | None) -> list[tuple]:
+    """Схлопывает несколько строк одного экзамена в одну пару.
+
+    Признак одной записи: соседние номера пар и одинаковый текст
+    «Экзамен ЧЧ:ММ …». Одиночные пары и заочка не затрагиваются.
+    """
+    if is_part_time_group(group):
+        return items
+
+    by_number = {number: (lesson, changed) for number, lesson, changed in items}
+    consumed: set[int] = set()
+    result: list[tuple] = []
+
+    for number, lesson, changed in items:
+        if number in consumed:
+            continue
+
+        info = _exam_info(lesson.subject)
+        if info is None or lesson.start_time:
+            result.append((number, lesson, changed))
+            continue
+
+        run = [(number, lesson, changed)]
+        next_number = number + 1
+        while next_number in by_number:
+            next_lesson, next_changed = by_number[next_number]
+            next_info = _exam_info(next_lesson.subject)
+            if (
+                next_info is None
+                or next_lesson.start_time
+                or next_info[1] != info[1]
+                or _normalized_subject(next_info[0]) != _normalized_subject(info[0])
+            ):
+                break
+            run.append((next_number, next_lesson, next_changed))
+            next_number += 1
+
+        if len(run) == 1:
+            result.append((number, lesson, changed))
+            continue
+
+        first_range = _lesson_time_range(run[0][1], run[0][0], group, day, faculty, course)
+        last_range = _lesson_time_range(run[-1][1], run[-1][0], group, day, faculty, course)
+        if not first_range or not first_range[0] or not last_range or not last_range[1]:
+            # Не рискуем потерять пары, если звонки не найдены.
+            result.append((number, lesson, changed))
+            continue
+
+        merged = copy(lesson)
+        merged.subject = info[0]
+        merged.teacher = next((item.teacher for _, item, _ in run if item.teacher), None)
+        merged.room = next((item.room for _, item, _ in run if item.room), None)
+        notes = []
+        for _, item, _ in run:
+            if item.notes and item.notes not in notes:
+                notes.append(item.notes)
+        merged.notes = "; ".join(notes) or None
+        # Начало берём из самого экзамена («Экзамен 10:05»), конец — из
+        # последней пары, которую он занимает.
+        merged.start_time, merged.end_time = info[1], last_range[1]
+        result.append((number, merged, any(item_changed for _, _, item_changed in run)))
+        consumed.update(item_number for item_number, _, _ in run[1:])
+
+    return result
 
 
 def _room_emoji(room: str, faculty: str) -> str:
@@ -145,6 +252,7 @@ def get_day_schedule(group: str, day: date, faculty: str = "permskaya", course: 
 
     items = [(number, merged[number], number in changes) for number in sorted(merged)]
     items.sort(key=_item_sort_key)
+    items = _merge_exam_pairs(items, group, day, faculty, course)
     return items, bool(changes)
 
 
