@@ -113,6 +113,13 @@ NOTES_RE = re.compile(r"\(([^)]{2,60})\)")
 TRAILING_ROOM_RE = re.compile(r"\s(\d{2,3}[а-яёА-ЯЁa-zA-Z]?)\s*$")
 MAX_HEADER_CELL_LEN = 40
 
+# Производственную практику в .xls растягивают по вертикали на несколько пар.
+# Разворачиваем только её: остальные объединённые ячейки (.xls) пока оставляем
+# как раньше, чтобы не менять пары других групп без запроса.
+PRACTICE_LABEL_RE = re.compile(
+    r"^\s*Производственная\s+практика\b", re.IGNORECASE
+)
+
 
 def normalize_subject_room(
     subject: str | None, room: str | None
@@ -646,9 +653,41 @@ def parse_excel_file(
     return _sorted_by_number(list(merged.values()))
 
 
+def _xls_merged_values(sheet, min_row: int = 0) -> dict[tuple[int, int], str]:
+    """Текст объединённых по вертикали ячеек производственной практики.
+
+    В .xls (в отличие от .xlsx) xlrd не разворачивает объединённые ячейки сам:
+    значение лежит только в верхней левой ячейке. Без этого практика,
+    растянутая с 1-й по 3-ю пару, выглядела как одна пара. Горизонтальные
+    объединения и другие предметы не трогаем: иначе текст одной группы попал
+    бы в соседнюю или изменились бы пары, о которых не просили. min_row не
+    даёт захватить заголовок блока, объединённый со строками пар.
+    """
+    merged: dict[tuple[int, int], str] = {}
+    for rlo, rhi, clo, chi in getattr(sheet, "merged_cells", ()):
+        if rlo < min_row or chi - clo != 1 or rhi - rlo <= 1:
+            continue
+        value = _clean(str(sheet.cell_value(rlo, clo)))
+        if not value or not PRACTICE_LABEL_RE.match(value):
+            continue
+        for row in range(rlo + 1, min(rhi, sheet.nrows)):
+            merged[(row, clo)] = value
+    return merged
+
+
 def _parse_xls_file(path: Path, default_date: date | None) -> list[GroupSchedule]:
     """Разбирает старый бинарный Excel-файл факультета Чернышевского."""
-    workbook = xlrd.open_workbook(path.as_posix(), on_demand=True)
+    # formatting_info нужен для sheet.merged_cells: без него xlrd не отдаёт
+    # объединённые диапазоны, и содержимое нижних строк теряется.
+    try:
+        workbook = xlrd.open_workbook(path.as_posix(), formatting_info=True)
+    except Exception:
+        # Если конкретный .xls не отдаёт форматирование, не роняем разбор:
+        # работаем как раньше, без разворота объединённых ячеек.
+        logger.warning(
+            "Не удалось прочитать форматирование .xls %s", path.name, exc_info=True
+        )
+        workbook = xlrd.open_workbook(path.as_posix(), on_demand=True)
     result: dict[str, GroupSchedule] = {}
     months = {
         "января": 1, "февраля": 2, "марта": 3, "апреля": 4,
@@ -687,6 +726,7 @@ def _parse_xls_file(path: Path, default_date: date | None) -> list[GroupSchedule
             h_row = block["header_row"]
             if h_row >= sheet.nrows:
                 continue
+            merged_values = _xls_merged_values(sheet, block["lesson_rows"].start)
 
             course_cols: list[tuple[int, int]] = []
             for c in range(sheet.ncols):
@@ -734,6 +774,8 @@ def _parse_xls_file(path: Path, default_date: date | None) -> list[GroupSchedule
             for r in block["lesson_rows"]:
                 for col_idx, group_name, course_num, time_col_idx in col_groups:
                     text = _clean(str(sheet.cell_value(r, col_idx)))
+                    if not text:
+                        text = merged_values.get((r, col_idx), "")
                     if not text:
                         continue
 

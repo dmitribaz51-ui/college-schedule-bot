@@ -8,6 +8,7 @@ from datetime import date, timedelta
 from app.database import repository as repo
 from app.parser.excel_parser import (
     MIDDAY_CLASS_HOUR,
+    PRACTICE_LABEL_RE,
     normalize_subject_room,
     split_lesson_text,
     split_teacher_room_pairs,
@@ -123,6 +124,72 @@ def _merge_exam_pairs(items: list[tuple], group: str, day: date,
         # Начало берём из самого экзамена («Экзамен 10:05»), конец — из
         # последней пары, которую он занимает.
         merged.start_time, merged.end_time = info[1], last_range[1]
+        result.append((number, merged, any(item_changed for _, _, item_changed in run)))
+        consumed.update(item_number for item_number, _, _ in run[1:])
+
+    return result
+
+
+def _merge_practice_pairs(items: list[tuple], group: str, day: date,
+                          faculty: str, course: int | None) -> list[tuple]:
+    """Схлопывает несколько строк производственной практики в одну.
+
+    В .xls ячейка «Производственная практика» часто объединена по вертикали.
+    После разворота она даёт пары 1, 2 и 3 с одинаковым текстом. Для студента
+    это одна практика с 08:30 до 12:00 (начало последней занятой пары), а не
+    три одинаковые строки. Заочку и обычные пары не затрагиваем.
+    """
+    if is_part_time_group(group):
+        return items
+
+    by_number = {number: (lesson, changed) for number, lesson, changed in items}
+    consumed: set[int] = set()
+    result: list[tuple] = []
+
+    for number, lesson, changed in items:
+        if number in consumed:
+            continue
+
+        if not PRACTICE_LABEL_RE.match(lesson.subject or "") or lesson.start_time:
+            result.append((number, lesson, changed))
+            continue
+
+        run = [(number, lesson, changed)]
+        next_number = number + 1
+        while next_number in by_number:
+            next_lesson, next_changed = by_number[next_number]
+            if (
+                not PRACTICE_LABEL_RE.match(next_lesson.subject or "")
+                or next_lesson.start_time
+                or _normalized_subject(next_lesson.subject)
+                != _normalized_subject(lesson.subject)
+                or (next_lesson.teacher or "") != (lesson.teacher or "")
+                or (next_lesson.room or "") != (lesson.room or "")
+            ):
+                break
+            run.append((next_number, next_lesson, next_changed))
+            next_number += 1
+
+        if len(run) == 1:
+            result.append((number, lesson, changed))
+            continue
+
+        first_range = _lesson_time_range(run[0][1], run[0][0], group, day, faculty, course)
+        last_range = _lesson_time_range(run[-1][1], run[-1][0], group, day, faculty, course)
+        if not first_range or not first_range[0] or not last_range or not last_range[0]:
+            # Не рискуем потерять пары, если звонки не найдены.
+            result.append((number, lesson, changed))
+            continue
+
+        merged = copy(lesson)
+        notes = []
+        for _, item, _ in run:
+            if item.notes and item.notes not in notes:
+                notes.append(item.notes)
+        merged.notes = "; ".join(notes) or None
+        # Конец практики — начало последней занятой пары: в таких файлах
+        # объединение доходит до строки 12:00, а не до конца 3-й пары.
+        merged.start_time, merged.end_time = first_range[0], last_range[0]
         result.append((number, merged, any(item_changed for _, _, item_changed in run)))
         consumed.update(item_number for item_number, _, _ in run[1:])
 
@@ -253,6 +320,7 @@ def get_day_schedule(group: str, day: date, faculty: str = "permskaya", course: 
     items = [(number, merged[number], number in changes) for number in sorted(merged)]
     items.sort(key=_item_sort_key)
     items = _merge_exam_pairs(items, group, day, faculty, course)
+    items = _merge_practice_pairs(items, group, day, faculty, course)
     return items, bool(changes)
 
 

@@ -7,7 +7,11 @@ from unittest.mock import patch
 from openpyxl import Workbook
 
 from app.database.models import Lesson
-from app.parser.excel_parser import split_lesson_text
+from app.parser.excel_parser import (
+    _xls_merged_values,
+    parse_excel_file,
+    split_lesson_text,
+)
 from app.services import schedule_service
 from app.services.class_hour import _read_start, get_class_hour_range
 
@@ -120,6 +124,70 @@ def test_different_exams_are_not_merged() -> None:
         )
 
     assert [number for number, _, _ in items] == [2, 3]
+
+
+def test_practice_spanning_three_pairs_is_one_lesson() -> None:
+    """Практика 1–3 пара: показываем 08:30–12:00 одной строкой."""
+    lessons = [
+        Lesson(subject="Производственная практика", lesson_number=number,
+               source_type="changes")
+        for number in (1, 2, 3)
+    ]
+    with patch.object(schedule_service.repo, "get_lessons", return_value=lessons):
+        items, _ = schedule_service.get_day_schedule(
+            "ТПИ-24-9", date(2026, 12, 1), "chernyshevskogo", 3
+        )
+        text = schedule_service.format_day_schedule(
+            "ТПИ-24-9", date(2026, 12, 1), "chernyshevskogo", 3
+        )
+
+    assert len(items) == 1
+    number, merged, _ = items[0]
+    assert number == 1
+    assert (merged.start_time, merged.end_time) == ("08:30", "12:00")
+    assert "1️⃣ <code>08:30-12:00</code> <b>Производственная практика</b>" in text
+    assert "2️⃣" not in text
+
+
+def test_xls_merged_values_expands_practice_only() -> None:
+    class _Sheet:
+        nrows = 7
+        merged_cells = [(1, 4, 2, 3), (2, 4, 4, 6), (4, 6, 5, 6)]
+
+        def cell_value(self, row: int, col: int) -> str:
+            if (row, col) == (1, 2):
+                return "Производственная практика"
+            if (row, col) == (4, 5):
+                return "Учебная практика"
+            return ""
+
+    # Горизонтальное объединение (2,4,4,6) и «Учебная практика» не трогаем.
+    values = _xls_merged_values(_Sheet(), min_row=1)
+    assert values == {
+        (2, 2): "Производственная практика",
+        (3, 2): "Производственная практика",
+    }
+    assert _xls_merged_values(_Sheet(), min_row=2) == {}
+
+
+def test_real_xls_merged_practice_is_expanded() -> None:
+    """Локальный файл: в .xls практика занимает пары 1–3, а не только первую."""
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "data/excel/chernyshevskogo/2026-09-22_schedule.xls"
+    )
+    if not path.is_file():
+        print("  (пропущено: нет локального файла)")
+        return
+
+    schedules = parse_excel_file(path)
+    schedule = next(s for s in schedules if s.group == "ТПИ-24-9")
+
+    assert [lesson.number for lesson in schedule.lessons] == [1, 2, 3]
+    assert all(
+        lesson.subject == "Производственная практика"
+        for lesson in schedule.lessons
+    )
 
 
 def test_time_cell_is_not_lesson_number() -> None:
