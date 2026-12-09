@@ -16,6 +16,10 @@ from app.parser.excel_downloader import (
     download_pdf,
 )
 from app.parser.excel_parser import parse_excel_file
+from app.parser.ocr_process import (
+    ocr_subprocess_enabled,
+    parse_scanned_pdf_subprocess,
+)
 from app.parser.pdf_parser import parse_pdf_file
 from app.parser.pdf_ocr import (
     OcrUnavailable,
@@ -50,6 +54,60 @@ PDF_RETRY_SLOW_AFTER = 3
 # По каждой уже сохранённой группе новых пар не должно стать меньше половины.
 PDF_MIN_GROUP_COVERAGE = 0.8
 PDF_MIN_LESSON_RATIO = 0.5
+
+# Свежие Excel-изменения перекачиваем каждый цикл, даже если URL уже известен:
+# сайт может заменить файл по тому же адресу (например, 8034file.xlsx).
+# Старые файлы не трогаем — иначе каждые 15 минут качали бы весь архив.
+CURRENT_CHANGES_REFRESH_DAYS = 10
+
+
+def _is_current_excel_changes(
+    link: ScheduleLink, faculty: str, today: date
+) -> bool:
+    """Это свежие изменения очников, которые нужно проверять без кэша URL."""
+    if faculty == "zaochnoe" or link.file_type != "changes":
+        return False
+    if link.schedule_date is None:
+        return False
+    return (
+        today - timedelta(days=1)
+        <= link.schedule_date
+        <= today + timedelta(days=CURRENT_CHANGES_REFRESH_DAYS)
+    )
+
+
+def _link_sort_key(item: tuple[str, ScheduleLink]) -> tuple:
+    """Сначала старые изменения, потом новые, затем базовые расписания.
+
+    Сайт отдаёт ссылки новыми сверху. Если сначала обрабатывать субботу,
+    а потом пятницу, долгая рассылка по субботе может задержать/оборвать
+    обработку пятницы. Старые даты важнее — они «догоняют» первыми.
+    """
+    _faculty, link = item
+    return (
+        0 if link.file_type == "changes" else 1,
+        link.schedule_date or date.max,
+        link.title,
+    )
+
+
+def _should_skip_link(
+    link: ScheduleLink,
+    faculty: str,
+    known_urls: set[str],
+    recheck_urls: set[str],
+    *,
+    force_reprocess: bool,
+    today: date,
+) -> bool:
+    """Пропускать ли ссылку по кэшу URL."""
+    if force_reprocess or link.url not in known_urls:
+        return False
+    if link.url in recheck_urls:
+        return False
+    if _is_current_excel_changes(link, faculty, today):
+        return False
+    return True
 
 
 def _pdf_error_is_retryable(error: str | None) -> bool:
@@ -360,10 +418,22 @@ async def _process_link(
 
     saved_groups: list[str] = []
     changed_groups: list[str] = []
+    changed_by_day: dict[date, list[str]] = {}
     saved_lessons = 0
-    had_any_prior_schedule = False
-    if link.schedule_date is not None:
-        had_any_prior_schedule = repo.has_schedule_for_date(link.schedule_date)
+
+    # Уведомление должно уходить на ту дату, которая реально в файле,
+    # а не на дату из названия ссылки. Иначе файл с несколькими днями
+    # сохраняется, но уведомление уходит не туда или пропускается.
+    schedule_days = {
+        (item.schedule_date or link.schedule_date)
+        for item in schedules
+        if (item.schedule_date or link.schedule_date) is not None
+    }
+    prior_days: set[date] = set()
+    if bot is not None and notify_users:
+        prior_days = {
+            day for day in schedule_days if repo.has_schedule_for_date(day)
+        }
 
     for schedule in schedules:
         day = schedule.schedule_date or link.schedule_date
@@ -381,9 +451,14 @@ async def _process_link(
             source_file_id=file_id, faculty=group_faculty,
         )
         saved_lessons += saved_count
-        saved_groups.append(schedule.group)
+        if schedule.group not in saved_groups:
+            saved_groups.append(schedule.group)
         if changed:
-            changed_groups.append(schedule.group)
+            if schedule.group not in changed_groups:
+                changed_groups.append(schedule.group)
+            day_groups = changed_by_day.setdefault(day, [])
+            if schedule.group not in day_groups:
+                day_groups.append(schedule.group)
 
     error = None if saved_groups else "Не удалось распознать ни одной группы"
     repo.upsert_file(
@@ -394,6 +469,7 @@ async def _process_link(
     )
     if not saved_groups:
         report.errors.append(f"{link.title}: группы не распознаны (нужна донастройка парсера)")
+        logger.error("FILE_EMPTY %s | %s", link.title, downloaded.path)
         return
 
     processed = ProcessedFile(
@@ -402,16 +478,22 @@ async def _process_link(
         lessons_saved=saved_lessons, changed_groups=changed_groups,
     )
     report.new_files.append(processed)
+    logger.info(
+        "FILE_OK %s | %s | групп=%s пар=%s изменено=%s",
+        link.schedule_date, link.title, len(saved_groups),
+        saved_lessons, len(changed_groups),
+    )
 
-    if bot is not None and notify_users and changed_groups:
-        is_new_day = link.file_type != "changes" and not had_any_prior_schedule
-        await notify_about_schedule_update(
-            bot,
-            schedule_date=link.schedule_date,
-            groups=changed_groups,
-            title=link.title,
-            is_new=is_new_day,
-        )
+    if bot is not None and notify_users:
+        for day, groups in changed_by_day.items():
+            is_new_day = link.file_type != "changes" and day not in prior_days
+            await notify_about_schedule_update(
+                bot,
+                schedule_date=day,
+                groups=groups,
+                title=link.title,
+                is_new=is_new_day,
+            )
 
 
 async def _process_pdf_link(
@@ -582,12 +664,20 @@ async def _process_pdf_link(
             ocr_error = f"PDF без текста, OCR недоступен: {reason}"
         else:
             try:
-                schedules = await asyncio.to_thread(
-                    parse_scanned_pdf,
-                    downloaded.path,
-                    default_groups=link.groups,
-                    default_date=link.schedule_date,
-                )
+                if ocr_subprocess_enabled():
+                    schedules = await parse_scanned_pdf_subprocess(
+                        downloaded.path,
+                        default_groups=link.groups,
+                        default_date=link.schedule_date,
+                    )
+                else:
+                    # Локальный запуск/тесты: без отдельного процесса.
+                    schedules = await asyncio.to_thread(
+                        parse_scanned_pdf,
+                        downloaded.path,
+                        default_groups=link.groups,
+                        default_date=link.schedule_date,
+                    )
             except OcrUnavailable as exc:
                 ocr_error = f"OCR недоступен: {exc}"
             except Exception as exc:
@@ -764,31 +854,49 @@ async def check_for_updates(
             ("chernyshevskogo", config.chernyshevskogo_page_url),
         ])
 
+    today = today_perm()
     pdf_links = await fetch_pdf_schedule_links(config.zaochnoe_page_url)
     # Старые недели не нужны, но 05.10/12.10 ещё полезны для истории.
-    oldest = today_perm() - timedelta(days=60)
+    oldest = today - timedelta(days=60)
     pdf_links = [
         link for link in pdf_links
         if link.schedule_date is not None and link.schedule_date >= oldest
     ]
     links_with_faculty.extend(("zaochnoe", link) for link in pdf_links)
+    # Пятница не должна ждать, пока бот разошлёт уведомления по субботе.
+    links_with_faculty.sort(key=_link_sort_key)
 
     report.links_found = len(links_with_faculty)
     if not links_with_faculty:
+        logger.warning("LINKS_EMPTY: сайт не отдал ни одной ссылки")
         return report
 
     known_urls = repo.get_processed_urls()
     # URL файлов, которые давно не проверялись (>25 минут)
     urls_needing_recheck = repo.get_urls_needing_recheck(minutes=25)
+    logger.info(
+        "LINKS_FOUND=%s known=%s recheck=%s",
+        len(links_with_faculty), len(known_urls), len(urls_needing_recheck),
+    )
 
     for faculty, link in links_with_faculty:
         if only_urls is not None and link.url not in only_urls:
             report.skipped += 1
             continue
-        # Пропускаем только если файл известен И не требует перепроверки И не force_reprocess
-        if link.url in known_urls and link.url not in urls_needing_recheck and not force_reprocess:
+        if _should_skip_link(
+            link,
+            faculty,
+            known_urls,
+            urls_needing_recheck,
+            force_reprocess=force_reprocess,
+            today=today,
+        ):
             report.skipped += 1
+            logger.debug("LINK_SKIP %s | %s", link.schedule_date, link.title)
             continue
+        logger.info(
+            "LINK_START %s | %s | %s", link.schedule_date, link.file_type, link.title
+        )
         try:
             if faculty == "zaochnoe":
                 await _process_pdf_link(

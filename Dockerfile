@@ -4,7 +4,10 @@ FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    OCR_SUBPROCESS=1 \
+    OCR_MEMORY_LIMIT_MB=600 \
+    OCR_TIMEOUT_SECONDS=180
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
