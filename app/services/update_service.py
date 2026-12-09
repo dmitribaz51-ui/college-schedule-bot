@@ -57,8 +57,9 @@ PDF_MIN_LESSON_RATIO = 0.5
 
 # Свежие Excel-изменения перекачиваем каждый цикл, даже если URL уже известен:
 # сайт может заменить файл по тому же адресу (например, 8034file.xlsx).
-# Старые файлы не трогаем — иначе каждые 15 минут качали бы весь архив.
-CURRENT_CHANGES_REFRESH_DAYS = 10
+# Окно — вчера…+3 дня: расписание публикуют максимум на 2–3 дня вперёд,
+# а новый URL обрабатывается сразу и без этого окна. Старые файлы не трогаем.
+CURRENT_CHANGES_REFRESH_DAYS = 3
 
 
 def _is_current_excel_changes(
@@ -372,7 +373,13 @@ async def _process_link(
     # data/excel/permskaya и data/excel/chernyshevskogo
     faculty_dir = config.excel_dir / faculty
     try:
-        downloaded = await download_excel(link.url, faculty_dir, file_name)
+        replace_existing = _is_current_excel_changes(
+            link, faculty, today_perm()
+        )
+        download_kwargs = {"replace_existing": True} if replace_existing else {}
+        downloaded = await download_excel(
+            link.url, faculty_dir, file_name, **download_kwargs
+        )
     except DownloadError as exc:
         repo.upsert_file(
             title=link.title, url=link.url, file_type=link.file_type, faculty=faculty,

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import uuid
 from dataclasses import dataclass
 from datetime import date
 from io import BytesIO
@@ -39,9 +41,11 @@ def build_file_name(schedule_date: date | None, file_type: str, url: str) -> str
     return f"{day}_{file_type}{suffix}"
 
 
-def _unique_path(directory: Path, file_name: str) -> Path:
+def _unique_path(
+    directory: Path, file_name: str, *, replace_existing: bool = False
+) -> Path:
     path = directory / file_name
-    if not path.exists():
+    if replace_existing or not path.exists():
         return path
     stem, suffix = path.stem, path.suffix
     for i in range(2, 100):
@@ -52,9 +56,19 @@ def _unique_path(directory: Path, file_name: str) -> Path:
 
 
 async def download_excel(
-    url: str, dest_dir: Path, file_name: str, timeout: float = 60.0
+    url: str,
+    dest_dir: Path,
+    file_name: str,
+    timeout: float = 60.0,
+    *,
+    replace_existing: bool = False,
 ) -> DownloadResult:
-    """Скачивает файл, проверяет его и сохраняет в data/excel."""
+    """Скачивает файл, проверяет его и сохраняет в data/excel.
+
+    ``replace_existing`` нужен для повторной проверки свежих changes: файл
+    по тому же URL перезаписывается атомарно, а не плодит копии ``_2``,
+    ``_3`` ... каждый цикл.
+    """
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -89,14 +103,32 @@ async def download_excel(
     except Exception as exc:  # повреждённый архив и т.п.
         raise DownloadError(f"Файл не открывается как Excel: {exc}") from exc
 
-    path = _unique_path(dest_dir, file_name)
+    path = _unique_path(
+        dest_dir, file_name, replace_existing=replace_existing
+    )
     try:
-        path.write_bytes(content)
+        if replace_existing:
+            # Атомарная замена: читатель видит либо старый, либо новый файл,
+            # но не половину скачанного.
+            temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                temp_path.write_bytes(content)
+                os.replace(temp_path, path)
+            finally:
+                temp_path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(content)
     except OSError as exc:
         raise DownloadError(f"Не удалось сохранить файл: {exc}") from exc
 
     digest = hashlib.sha256(content).hexdigest()
-    logger.info("Скачан файл %s (%s КБ, листы: %s)", path.name, size // 1024, sheet_names)
+    logger.info(
+        "Скачан файл %s (%s КБ, листы: %s%s)",
+        path.name,
+        size // 1024,
+        sheet_names,
+        ", перезаписан" if replace_existing else "",
+    )
     return DownloadResult(path=path, size=size, sha256=digest, sheet_names=sheet_names)
 
 

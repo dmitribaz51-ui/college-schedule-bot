@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.database import database as db
-from app.parser.excel_downloader import DownloadResult
+from app.parser.excel_downloader import DownloadResult, _unique_path
 from app.parser.excel_parser import GroupSchedule, ParsedLesson
 from app.parser.website_parser import ScheduleLink
 from app.services import update_service as us
@@ -82,6 +82,15 @@ def test_links_are_sorted_old_changes_first():
     assert [item[1].title for item in ordered] == ["Пятница", "Суббота", "База"]
 
 
+def test_current_changes_overwrite_same_file_instead_of_copy(tmp_path):
+    name = "2026-12-11_changes.xlsx"
+    first = _unique_path(tmp_path, name, replace_existing=True)
+    first.write_bytes(b"old")
+    again = _unique_path(tmp_path, name, replace_existing=True)
+    assert again == first
+    assert not (tmp_path / "2026-12-11_changes_2.xlsx").exists()
+
+
 def _schedule(group: str, day: date) -> GroupSchedule:
     return GroupSchedule(
         group=group,
@@ -99,6 +108,54 @@ def _schedule(group: str, day: date) -> GroupSchedule:
 
 
 @pytest.mark.anyio
+async def test_repeated_current_file_does_not_duplicate_notifications(
+    monkeypatch, tmp_path
+):
+    db.init_db("sqlite:///:memory:")
+    link = _link(date(2026, 12, 11), title="Повторная проверка")
+    path = tmp_path / "changes.xlsx"
+    path.write_bytes(b"fake")
+    calls: list[date] = []
+
+    async def fake_download(url, dest_dir, file_name, **kwargs):
+        assert kwargs.get("replace_existing") is True
+        return DownloadResult(
+            path=path,
+            size=4,
+            sha256="same-hash",
+            sheet_names=[],
+        )
+
+    async def fake_notify(bot, *, schedule_date, groups, title, is_new=False):
+        calls.append(schedule_date)
+        return len(groups)
+
+    monkeypatch.setattr(us, "download_excel", fake_download)
+    monkeypatch.setattr(
+        us,
+        "parse_excel_file",
+        lambda file_path, default_date=None: [
+            _schedule("ТД-24-9", date(2026, 12, 11))
+        ],
+    )
+    monkeypatch.setattr(us, "notify_about_schedule_update", fake_notify)
+
+    for _ in range(2):
+        report = us.UpdateReport()
+        await us._process_link(
+            link,
+            report,
+            bot=SimpleNamespace(),
+            faculty="permskaya",
+            notify_users=True,
+        )
+        assert report.errors == []
+
+    # Первый раз — одно уведомление, второй раз содержимое не изменилось.
+    assert calls == [date(2026, 12, 11)]
+
+
+@pytest.mark.anyio
 async def test_notification_uses_lesson_date_not_link_date(monkeypatch, tmp_path):
     db.init_db("sqlite:///:memory:")
     day_in_file = date(2026, 12, 12)
@@ -106,7 +163,8 @@ async def test_notification_uses_lesson_date_not_link_date(monkeypatch, tmp_path
     path = tmp_path / "changes.xlsx"
     path.write_bytes(b"fake")
 
-    async def fake_download(url, dest_dir, file_name):
+    async def fake_download(url, dest_dir, file_name, **kwargs):
+        assert kwargs.get("replace_existing") is True
         return DownloadResult(
             path=path,
             size=4,
